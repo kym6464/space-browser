@@ -29,3 +29,7 @@ space-browser use personal --once        # open next link in Personal, then auto
 space-browser use personal --for 10m     # route links to Personal for 10 minutes (default TTL)
 space-browser reset                      # immediately revert to default profile
 ```
+
+## Related
+
+- [tinycast-extensions](https://github.com/kym6464/tinycast-extensions) — Space-aware Ghostty and Finder extensions for Tinycast (focus or create windows/tabs on the current macOS Space, and open Finder folders in Ghostty without duplicate tabs or Dock icons).
