@@ -7,16 +7,33 @@ A tiny, zero-dependency macOS default browser shim that routes `http`/`https` li
 - **Chrome window exists on current Space:** opens the link as a new tab in your default profile.
 - **Temporary profile override:** switch to another profile (e.g. a personal or service account) for one link (`--once`) or a short window (`--for 10m`)—opening a new window in that profile on the current Space, then automatically reverting to your default.
 
-## Build & Install
+## Install
+
+### Homebrew (recommended)
+
+```sh
+brew install --cask --no-quarantine kym6464/tap/space-browser
+```
+
+This installs `/Applications/SpaceBrowser.app` and the `space-browser` CLI. *(Because the app is ad-hoc signed, `--no-quarantine` avoids the Gatekeeper prompt—or run `xattr -dr com.apple.quarantine /Applications/SpaceBrowser.app` after installing.)*
+
+Then configure your default browser and Chrome profile:
+
+1. Set **SpaceBrowser** as your default browser:
+   **System Settings → Desktop & Dock → Default web browser → SpaceBrowser**
+2. Set your default Chrome profile:
+   ```sh
+   space-browser profiles
+   space-browser default work
+   ```
+
+### Build from source
 
 ```sh
 ./build.sh
 ```
 
-This compiles and installs `~/Applications/SpaceBrowser.app`, registers it with LaunchServices, and symlinks `~/scripts/space-browser`.
-
-Then set **SpaceBrowser** as your default browser:
-- **System Settings → Desktop & Dock → Default web browser → SpaceBrowser**
+Compiles and installs `~/Applications/SpaceBrowser.app`, registers it with LaunchServices, and symlinks `~/scripts/space-browser`.
 
 ## Usage (`space-browser`)
 
