@@ -6,6 +6,7 @@ A tiny, zero-dependency macOS default browser shim that routes `http`/`https` li
 - **No Chrome window on current Space:** opens the link in a **new Chrome window** on the current Space instead of jumping to another Space.
 - **Chrome window exists on current Space:** opens the link as a new tab in your default profile.
 - **Temporary profile override:** switch to another profile (e.g. a personal or service account) for one link (`--once`) or a short window (`--for 10m`)—opening a new window in that profile on the current Space, then automatically reverting to your default.
+- **Direct Slack deep links:** intercepts `*.slack.com/archives/...` and `app.slack.com/client/...` links and opens them straight in Slack.app via `slack://` (no throwaway Chrome redirect tab). Auto-discovers signed-in workspaces from Slack’s local state; pairs nicely with setting Slack’s Dock option to **Assign To → All Desktops**.
 
 ## Install
 
@@ -52,4 +53,4 @@ space-browser reset                      # immediately revert to default profile
 
 ## Related
 
-- [tinycast-extensions](https://github.com/kym6464/tinycast-extensions) — Space-aware Ghostty and Finder extensions for Tinycast (focus or create windows/tabs on the current macOS Space, and open Finder folders in Ghostty without duplicate tabs or Dock icons).
+- [tinycast-extensions](https://github.com/kym6464/tinycast-extensions) — Space-aware Ghostty, Finder, Chrome, and Slack extensions for Tinycast.

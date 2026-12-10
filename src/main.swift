@@ -10,8 +10,10 @@ struct OverrideConfig: Codable {
 }
 
 struct AppConfig: Codable {
-    let defaultProfileDirectory: String
-    let defaultProfileName: String
+    let defaultProfileDirectory: String?
+    let defaultProfileName: String?
+    let slackDeepLinks: Bool?
+    let slackWorkspaces: [String: String]?
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -40,7 +42,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard !urls.isEmpty else { return }
         handledAnyURL = true
 
-        let (profileDir, isOverride) = resolveProfile()
+        let appConfig = loadAppConfig()
+        var slackURLs: [URL] = []
+        var browserURLs: [URL] = []
+
+        let slackEnabled = (appConfig?.slackDeepLinks ?? true) && isSlackAvailable()
+        for url in urls {
+            if slackEnabled, let deepLink = rewriteSlackURL(url, config: appConfig) {
+                slackURLs.append(deepLink)
+            } else {
+                browserURLs.append(url)
+            }
+        }
+
+        for deepLink in slackURLs {
+            NSWorkspace.shared.open(deepLink)
+        }
+
+        if !browserURLs.isEmpty {
+            openInChrome(browserURLs, config: appConfig)
+        }
+
+        scheduleExit(delay: 0.4)
+    }
+
+    private func openInChrome(_ urls: [URL], config: AppConfig?) {
+        let (profileDir, isOverride) = resolveProfile(config: config)
         let chromeOnCurrentSpace = hasChromeWindowOnCurrentSpace()
         let openNewWindow = !chromeOnCurrentSpace || isOverride
 
@@ -60,18 +87,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             try process.run()
         } catch {
             // Fallback to NSWorkspace if direct binary invocation fails.
-            let config = NSWorkspace.OpenConfiguration()
+            let openConfig = NSWorkspace.OpenConfiguration()
             NSWorkspace.shared.open(
                 urls,
                 withApplicationAt: URL(fileURLWithPath: "/Applications/Google Chrome.app"),
-                configuration: config
+                configuration: openConfig
             )
         }
-
-        scheduleExit(delay: 0.4)
     }
 
-    private func resolveProfile() -> (directory: String, isOverride: Bool) {
+    private func loadAppConfig() -> AppConfig? {
+        let configURL = configDir.appendingPathComponent("config.json")
+        guard let data = try? Data(contentsOf: configURL) else { return nil }
+        return try? JSONDecoder().decode(AppConfig.self, from: data)
+    }
+
+    private func resolveProfile(config: AppConfig?) -> (directory: String, isOverride: Bool) {
         let fm = FileManager.default
         let overrideURL = configDir.appendingPathComponent("override.json")
 
@@ -89,13 +120,138 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        let configURL = configDir.appendingPathComponent("config.json")
-        if let data = try? Data(contentsOf: configURL),
-           let cfg = try? JSONDecoder().decode(AppConfig.self, from: data) {
-            return (cfg.defaultProfileDirectory, false)
+        if let dir = config?.defaultProfileDirectory, !dir.isEmpty {
+            return (dir, false)
         }
 
         return ("Default", false)
+    }
+
+    private func isSlackAvailable() -> Bool {
+        guard let probe = URL(string: "slack://open") else { return false }
+        return NSWorkspace.shared.urlForApplication(toOpen: probe) != nil
+    }
+
+    private func rewriteSlackURL(_ url: URL, config: AppConfig?) -> URL? {
+        guard let scheme = url.scheme?.lowercased(),
+              scheme == "https" || scheme == "http",
+              let host = url.host?.lowercased(),
+              host.hasSuffix(".slack.com") else {
+            return nil
+        }
+
+        let parts = url.pathComponents.filter { $0 != "/" }
+        let queryItems = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        let queryMap = Dictionary(grouping: queryItems, by: { $0.name }).compactMapValues { $0.first?.value }
+
+        // Case 1: https://app.slack.com/client/<TEAM_ID>/<CHANNEL_ID>[/thread/<CHANNEL_ID>-<THREAD_TS>]
+        if host == "app.slack.com", parts.count >= 3, parts[0] == "client" {
+            let teamID = parts[1]
+            let channelID = parts[2]
+            var threadTS: String? = nil
+            if parts.count >= 5, parts[3] == "thread", let dash = parts[4].firstIndex(of: "-") {
+                let candidate = String(parts[4][parts[4].index(after: dash)...])
+                if !candidate.isEmpty {
+                    threadTS = candidate
+                }
+            }
+            return buildSlackDeepLink(teamID: teamID, channelID: channelID, messageTS: nil, threadTS: threadTS)
+        }
+
+        // Case 2: https://<workspace>.slack.com/archives/<CHANNEL_ID>[/p<TIMESTAMP>][?thread_ts=...]
+        if parts.count >= 2, parts[0] == "archives" {
+            let channelID = parts[1]
+            guard let teamID = resolveSlackTeamID(forHost: host, config: config) else {
+                return nil
+            }
+            var messageTS: String? = nil
+            if parts.count >= 3 {
+                messageTS = parseSlackPathTimestamp(parts[2])
+            }
+            let threadTS = queryMap["thread_ts"]
+            return buildSlackDeepLink(teamID: teamID, channelID: channelID, messageTS: messageTS, threadTS: threadTS)
+        }
+
+        return nil
+    }
+
+    private func parseSlackPathTimestamp(_ segment: String) -> String? {
+        guard segment.hasPrefix("p") else { return nil }
+        let digits = String(segment.dropFirst())
+        guard digits.count > 6, digits.allSatisfy({ $0.isNumber }) else { return nil }
+        let splitIdx = digits.index(digits.endIndex, offsetBy: -6)
+        return "\(digits[..<splitIdx]).\(digits[splitIdx...])"
+    }
+
+    private func buildSlackDeepLink(
+        teamID: String,
+        channelID: String,
+        messageTS: String?,
+        threadTS: String?
+    ) -> URL? {
+        var components = URLComponents()
+        components.scheme = "slack"
+        components.host = "channel"
+        var items = [
+            URLQueryItem(name: "team", value: teamID),
+            URLQueryItem(name: "id", value: channelID),
+        ]
+        if let messageTS, !messageTS.isEmpty {
+            items.append(URLQueryItem(name: "message", value: messageTS))
+        }
+        if let threadTS, !threadTS.isEmpty {
+            items.append(URLQueryItem(name: "thread_ts", value: threadTS))
+        }
+        components.queryItems = items
+        return components.url
+    }
+
+    private func resolveSlackTeamID(forHost host: String, config: AppConfig?) -> String? {
+        // 1. Explicit workspace overrides from ~/.config/space-browser/config.json
+        if let custom = config?.slackWorkspaces {
+            for (key, value) in custom {
+                let normKey = key.lowercased()
+                if normKey == host || "\(normKey).slack.com" == host || "\(normKey).enterprise.slack.com" == host {
+                    return value
+                }
+            }
+        }
+
+        // 2. Auto-discover from Slack's local root-state.json
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let statePaths = [
+            home.appendingPathComponent("Library/Application Support/Slack/storage/root-state.json"),
+            home.appendingPathComponent("Library/Containers/com.tinyspeck.slackmacgap/Data/Library/Application Support/Slack/storage/root-state.json"),
+        ]
+
+        for stateURL in statePaths {
+            guard let data = try? Data(contentsOf: stateURL),
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                continue
+            }
+            for section in ["workspaces", "teams"] {
+                guard let entries = root[section] as? [String: Any] else { continue }
+                for (_, rawEntry) in entries {
+                    guard let entry = rawEntry as? [String: Any],
+                          let id = entry["id"] as? String,
+                          !id.isEmpty else {
+                        continue
+                    }
+                    if let urlStr = entry["url"] as? String,
+                       let entryHost = URL(string: urlStr)?.host?.lowercased(),
+                       entryHost == host {
+                        return id
+                    }
+                    if let domain = (entry["domain"] as? String)?.lowercased(), !domain.isEmpty {
+                        if "\(domain).slack.com" == host || "\(domain).enterprise.slack.com" == host {
+                            return id
+                        }
+                    }
+                }
+            }
+        }
+
+        return nil
     }
 
     private func hasChromeWindowOnCurrentSpace() -> Bool {
@@ -130,6 +286,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 let app = NSApplication.shared
+app.setActivationPolicy(.prohibited)
 let delegate = AppDelegate()
 app.delegate = delegate
 app.run()

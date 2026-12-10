@@ -108,9 +108,50 @@ def cmd_profiles():
         print(f"{p['directory']:12s}  {p['name']}{email}{marker}")
 
 
+def discover_slack_workspaces():
+    candidates = [
+        Path.home() / "Library/Application Support/Slack/storage/root-state.json",
+        Path.home()
+        / "Library/Containers/com.tinyspeck.slackmacgap/Data/Library/Application Support/Slack/storage/root-state.json",
+    ]
+    found = {}
+    for p in candidates:
+        if not p.exists():
+            continue
+        try:
+            root = json.loads(p.read_text())
+        except Exception:
+            continue
+        for section in ("workspaces", "teams"):
+            entries = root.get(section)
+            if not isinstance(entries, dict):
+                continue
+            for entry in entries.values():
+                if not isinstance(entry, dict):
+                    continue
+                tid = entry.get("id")
+                domain = entry.get("domain") or ""
+                if tid and tid not in found:
+                    found[tid] = domain or entry.get("url") or tid
+    return found
+
+
 def cmd_status():
     cfg = load_config()
     print(f"Default:  {cfg.get('defaultProfileName')} [{cfg.get('defaultProfileDirectory')}]")
+    slack_enabled = cfg.get("slackDeepLinks", True)
+    if slack_enabled:
+        ws = discover_slack_workspaces()
+        custom = cfg.get("slackWorkspaces") or {}
+        parts = []
+        if ws:
+            parts.append(f"{len(ws)} auto-detected")
+        if custom:
+            parts.append(f"{len(custom)} configured")
+        detail = f" ({', '.join(parts)})" if parts else " (no workspaces detected)"
+        print(f"Slack:    enabled{detail}")
+    else:
+        print("Slack:    disabled")
     if not OVERRIDE_FILE.exists():
         print("Override: none")
         return
@@ -200,16 +241,10 @@ def cmd_default(args):
     profile = match_profile(args[0], load_chrome_profiles())
     label = f"{profile['name']} ({profile['email']})" if profile["email"] else profile["name"]
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    CONFIG_FILE.write_text(
-        json.dumps(
-            {
-                "defaultProfileDirectory": profile["directory"],
-                "defaultProfileName": label,
-            },
-            indent=2,
-        )
-        + "\n"
-    )
+    cfg = load_config()
+    cfg["defaultProfileDirectory"] = profile["directory"]
+    cfg["defaultProfileName"] = label
+    CONFIG_FILE.write_text(json.dumps(cfg, indent=2) + "\n")
     print(f"Default profile set to {label} [{profile['directory']}].")
 
 
