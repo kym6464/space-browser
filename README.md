@@ -20,8 +20,10 @@ This installs `/Applications/SpaceBrowser.app` and the `space-browser` CLI. *(Th
 
 Then configure your default browser and Chrome profile:
 
-1. Set **SpaceBrowser** as your default browser:
-   **System Settings → Desktop & Dock → Default web browser → SpaceBrowser**
+1. Set **SpaceBrowser** as your default browser in **System Settings → Desktop & Dock → Default web browser**:
+   ```sh
+   open "x-apple.systempreferences:com.apple.Desktop-Settings.extension"
+   ```
 2. Set your default Chrome profile:
    ```sh
    space-browser profiles
