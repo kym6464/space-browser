@@ -12,10 +12,11 @@ A tiny, zero-dependency macOS default browser shim that routes `http`/`https` li
 ### Homebrew (recommended)
 
 ```sh
-brew install --cask --no-quarantine kym6464/tap/space-browser
+brew install --cask kym6464/tap/space-browser
+xattr -dr com.apple.quarantine /Applications/SpaceBrowser.app
 ```
 
-This installs `/Applications/SpaceBrowser.app` and the `space-browser` CLI. *(Because the app is ad-hoc signed, `--no-quarantine` avoids the Gatekeeper prompt—or run `xattr -dr com.apple.quarantine /Applications/SpaceBrowser.app` after installing.)*
+This installs `/Applications/SpaceBrowser.app` and the `space-browser` CLI. *(The `xattr` step clears the macOS Gatekeeper quarantine flag since the app is ad-hoc signed.)*
 
 Then configure your default browser and Chrome profile:
 
