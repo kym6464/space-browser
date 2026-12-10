@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+"""CLI for managing SpaceBrowser's default Chrome profile and temporary overrides."""
+
+import json
+import os
+import re
+import sys
+import time
+from pathlib import Path
+
+CHROME_LOCAL_STATE = Path.home() / "Library/Application Support/Google/Chrome/Local State"
+XDG_CONFIG_HOME = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+CONFIG_DIR = XDG_CONFIG_HOME / "space-browser"
+CONFIG_FILE = CONFIG_DIR / "config.json"
+OVERRIDE_FILE = CONFIG_DIR / "override.json"
+
+DEFAULT_FALLBACK = {
+    "defaultProfileDirectory": "Default",
+    "defaultProfileName": "Default",
+}
+
+
+def load_chrome_profiles():
+    if not CHROME_LOCAL_STATE.exists():
+        sys.exit(f"Chrome Local State not found at {CHROME_LOCAL_STATE}")
+    data = json.loads(CHROME_LOCAL_STATE.read_text())
+    info_cache = data.get("profile", {}).get("info_cache", {})
+    profiles = []
+    for directory, meta in info_cache.items():
+        profiles.append(
+            {
+                "directory": directory,
+                "name": meta.get("name") or directory,
+                "email": meta.get("user_name") or "",
+            }
+        )
+    profiles.sort(key=lambda p: p["name"].lower())
+    return profiles
+
+
+def match_profile(query, profiles):
+    q = query.strip().lower()
+    exact = [
+        p
+        for p in profiles
+        if q in (p["directory"].lower(), p["name"].lower(), p["email"].lower())
+    ]
+    if len(exact) == 1:
+        return exact[0]
+    partial = [
+        p
+        for p in profiles
+        if q in p["directory"].lower()
+        or q in p["name"].lower()
+        or q in p["email"].lower()
+    ]
+    if len(partial) == 1:
+        return partial[0]
+    if len(partial) > 1:
+        opts = "\n".join(
+            f"  - {p['name']} ({p['email'] or 'no email'}) [{p['directory']}]"
+            for p in partial
+        )
+        sys.exit(f"Ambiguous profile {query!r}. Matches:\n{opts}")
+    opts = "\n".join(
+        f"  - {p['name']} ({p['email'] or 'no email'}) [{p['directory']}]"
+        for p in profiles
+    )
+    sys.exit(f"No Chrome profile matched {query!r}. Available:\n{opts}")
+
+
+def parse_duration(spec):
+    m = re.fullmatch(r"(\d+)\s*([smhd]?)", spec.strip().lower())
+    if not m:
+        sys.exit(f"Invalid duration {spec!r}. Examples: 30s, 5m, 1h")
+    amount = int(m.group(1))
+    unit = m.group(2) or "m"
+    mult = {"s": 1, "m": 60, "h": 3600, "d": 86400}[unit]
+    return amount * mult
+
+
+def format_remaining(seconds):
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return f"{seconds}s"
+    mins, secs = divmod(seconds, 60)
+    if mins < 60:
+        return f"{mins}m {secs}s" if secs else f"{mins}m"
+    hours, mins = divmod(mins, 60)
+    return f"{hours}h {mins}m" if mins else f"{hours}h"
+
+
+def load_config():
+    if CONFIG_FILE.exists():
+        try:
+            return json.loads(CONFIG_FILE.read_text())
+        except Exception:
+            pass
+    return DEFAULT_FALLBACK
+
+
+def cmd_profiles():
+    cfg = load_config()
+    default_dir = cfg.get("defaultProfileDirectory", "Default")
+    for p in load_chrome_profiles():
+        marker = " (default)" if p["directory"] == default_dir else ""
+        email = f" <{p['email']}>" if p["email"] else ""
+        print(f"{p['directory']:12s}  {p['name']}{email}{marker}")
+
+
+def cmd_status():
+    cfg = load_config()
+    print(f"Default:  {cfg.get('defaultProfileName')} [{cfg.get('defaultProfileDirectory')}]")
+    if not OVERRIDE_FILE.exists():
+        print("Override: none")
+        return
+    try:
+        ov = json.loads(OVERRIDE_FILE.read_text())
+    except Exception:
+        print("Override: invalid (run `space-browser reset`)")
+        return
+    expires_at = ov.get("expiresAt")
+    if expires_at is not None and time.time() > expires_at:
+        OVERRIDE_FILE.unlink(missing_ok=True)
+        print("Override: none (expired)")
+        return
+    mode_parts = []
+    if ov.get("once"):
+        mode_parts.append("next link only")
+    if expires_at is not None:
+        mode_parts.append(f"{format_remaining(expires_at - time.time())} left")
+    mode = ", ".join(mode_parts) if mode_parts else "until reset"
+    print(f"Override: {ov.get('profileName')} [{ov.get('profileDirectory')}] ({mode})")
+
+
+def cmd_use(args):
+    if not args:
+        sys.exit("Usage: space-browser use <profile> [--once | --for 10m | --until-reset]")
+    query = args[0]
+    rest = args[1:]
+
+    once = False
+    duration_secs = None
+    until_reset = False
+
+    i = 0
+    while i < len(rest):
+        flag = rest[i]
+        if flag == "--once":
+            once = True
+            i += 1
+        elif flag == "--until-reset":
+            until_reset = True
+            i += 1
+        elif flag == "--for":
+            if i + 1 >= len(rest):
+                sys.exit("--for requires a duration (e.g. --for 10m)")
+            duration_secs = parse_duration(rest[i + 1])
+            i += 2
+        else:
+            sys.exit(f"Unknown option: {flag}")
+
+    if not once and duration_secs is None and not until_reset:
+        duration_secs = 600  # Default 10m safety TTL
+
+    profile = match_profile(query, load_chrome_profiles())
+    label = f"{profile['name']} ({profile['email']})" if profile["email"] else profile["name"]
+
+    payload = {
+        "profileDirectory": profile["directory"],
+        "profileName": label,
+        "once": once,
+    }
+    if duration_secs is not None:
+        payload["expiresAt"] = time.time() + duration_secs
+
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    OVERRIDE_FILE.write_text(json.dumps(payload, indent=2) + "\n")
+
+    if once:
+        suffix = "for the next link only"
+    elif duration_secs is not None:
+        suffix = f"for {format_remaining(duration_secs)}"
+    else:
+        suffix = "until reset"
+    print(f"Switched SpaceBrowser to {label} [{profile['directory']}] {suffix}.")
+
+
+def cmd_reset():
+    if OVERRIDE_FILE.exists():
+        OVERRIDE_FILE.unlink()
+        print("Cleared override; back to default profile.")
+    else:
+        print("No active override.")
+
+
+def cmd_default(args):
+    if not args:
+        sys.exit("Usage: space-browser default <profile>")
+    profile = match_profile(args[0], load_chrome_profiles())
+    label = f"{profile['name']} ({profile['email']})" if profile["email"] else profile["name"]
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    CONFIG_FILE.write_text(
+        json.dumps(
+            {
+                "defaultProfileDirectory": profile["directory"],
+                "defaultProfileName": label,
+            },
+            indent=2,
+        )
+        + "\n"
+    )
+    print(f"Default profile set to {label} [{profile['directory']}].")
+
+
+def usage():
+    print(
+        """Usage: space-browser <command>
+
+Commands:
+  status                              Show default profile and active override
+  profiles                            List Chrome profiles
+  use <name|email> [--once|--for 10m] Temporarily route links to another profile (default: 10m)
+  reset                               Clear temporary override back to default
+  default <name|email>                Change the default profile"""
+    )
+
+
+def main():
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help", "help"):
+        usage()
+        return
+    cmd = sys.argv[1]
+    rest = sys.argv[2:]
+    if cmd == "status":
+        cmd_status()
+    elif cmd == "profiles":
+        cmd_profiles()
+    elif cmd == "use":
+        cmd_use(rest)
+    elif cmd == "reset":
+        cmd_reset()
+    elif cmd == "default":
+        cmd_default(rest)
+    else:
+        sys.exit(f"Unknown command: {cmd}\nRun `space-browser --help` for usage.")
+
+
+if __name__ == "__main__":
+    main()
