@@ -15,6 +15,7 @@ struct AppConfig: Codable {
     let slackDeepLinks: Bool?
     let slackWorkspaces: [String: String]?
     let autoTile: Bool?
+    let focusExistingTab: Bool?
 }
 
 struct WindowSnapshot {
@@ -76,11 +77,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func openInChrome(_ urls: [URL], config: AppConfig?) {
         let (profileDir, isOverride) = resolveProfile(config: config)
         let currentWindows = getCurrentSpaceWindows()
-        let existingChromeIDs = Set(
-            currentWindows.filter { $0.owner == "Google Chrome" }.map { $0.windowNumber }
-        )
+        let chromeWindowsOnSpace = currentWindows.filter { $0.owner == "Google Chrome" }
+        let existingChromeIDs = Set(chromeWindowsOnSpace.map { $0.windowNumber })
         let chromeOnCurrentSpace = !existingChromeIDs.isEmpty
         let openNewWindow = !chromeOnCurrentSpace || isOverride
+
+        var remainingURLs = urls
+        let focusExistingEnabled = config?.focusExistingTab ?? true
+        if !openNewWindow && focusExistingEnabled {
+            let spaceBounds = chromeWindowsOnSpace.map { $0.bounds }
+            var unmatched: [URL] = []
+            for url in urls {
+                if !focusExistingChromeTab(for: url, chromeBoundsOnSpace: spaceBounds) {
+                    unmatched.append(url)
+                }
+            }
+            remainingURLs = unmatched
+            if remainingURLs.isEmpty {
+                scheduleExit(delay: 0.2)
+                return
+            }
+        }
 
         let autoTileEnabled = config?.autoTile ?? true
         let targetBounds: CGRect? = (openNewWindow && autoTileEnabled)
@@ -91,7 +108,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if openNewWindow {
             args.append("--new-window")
         }
-        args.append(contentsOf: urls.map { $0.absoluteString })
+        args.append(contentsOf: remainingURLs.map { $0.absoluteString })
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: chromeBinary)
@@ -105,7 +122,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // Fallback to NSWorkspace if direct binary invocation fails.
             let openConfig = NSWorkspace.OpenConfiguration()
             NSWorkspace.shared.open(
-                urls,
+                remainingURLs,
                 withApplicationAt: URL(fileURLWithPath: "/Applications/Google Chrome.app"),
                 configuration: openConfig
             )
@@ -239,6 +256,114 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         osa.standardError = FileHandle.nullDevice
         try? osa.run()
         osa.waitUntilExit()
+    }
+
+    private func appleScriptString(_ value: String) -> String {
+        let escaped = value
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        return "\"\(escaped)\""
+    }
+
+    private func normalizeURLForComparison(_ url: URL) -> String {
+        var str = url.absoluteString
+        if let hashIdx = str.firstIndex(of: "#") {
+            str = String(str[..<hashIdx])
+        }
+        while str.count > 1 && str.hasSuffix("/") {
+            str.removeLast()
+        }
+        return str
+    }
+
+    private func focusExistingChromeTab(for url: URL, chromeBoundsOnSpace: [CGRect]) -> Bool {
+        guard !chromeBoundsOnSpace.isEmpty else { return false }
+
+        let targetLiteral = appleScriptString(normalizeURLForComparison(url))
+        let boundsEntries = chromeBoundsOnSpace.map { rect -> String in
+            let l = Int(rect.minX.rounded())
+            let t = Int(rect.minY.rounded())
+            let r = Int(rect.maxX.rounded())
+            let b = Int(rect.maxY.rounded())
+            return "{\(l), \(t), \(r), \(b)}"
+        }.joined(separator: ", ")
+
+        let script = """
+        on absVal(n)
+            if n < 0 then return -n
+            return n
+        end absVal
+
+        on boundsMatch(b1, b2)
+            set tol to 6
+            return (my absVal((item 1 of b1) - (item 1 of b2)) <= tol) and ¬
+                   (my absVal((item 2 of b1) - (item 2 of b2)) <= tol) and ¬
+                   (my absVal((item 3 of b1) - (item 3 of b2)) <= tol) and ¬
+                   (my absVal((item 4 of b1) - (item 4 of b2)) <= tol)
+        end boundsMatch
+
+        on normalizeURL(u)
+            set s to u as text
+            set AppleScript's text item delimiters to "#"
+            if (count of text items of s) > 1 then
+                set s to text item 1 of s
+            end if
+            set AppleScript's text item delimiters to ""
+            repeat while (length of s) > 1 and (character -1 of s) is "/"
+                set s to text 1 thru -2 of s
+            end repeat
+            return s
+        end normalizeURL
+
+        set targetURL to \(targetLiteral)
+        set spaceBounds to {\(boundsEntries)}
+
+        if not (application "Google Chrome" is running) then
+            return "not_found"
+        end if
+
+        tell application "Google Chrome"
+            repeat with w in windows
+                set wb to bounds of w
+                set onSpace to false
+                repeat with sb in spaceBounds
+                    if my boundsMatch(wb, sb) then
+                        set onSpace to true
+                        exit repeat
+                    end if
+                end repeat
+                if onSpace then
+                    set tabCount to count of tabs of w
+                    repeat with i from 1 to tabCount
+                        if my normalizeURL(URL of tab i of w) is targetURL then
+                            set active tab index of w to i
+                            set index of w to 1
+                            activate
+                            return "found"
+                        end if
+                    end repeat
+                end if
+            end repeat
+        end tell
+        return "not_found"
+        """
+
+        let pipe = Pipe()
+        let osa = Process()
+        osa.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        osa.arguments = ["-e", script]
+        osa.standardOutput = pipe
+        osa.standardError = FileHandle.nullDevice
+
+        do {
+            try osa.run()
+            osa.waitUntilExit()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            let output = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return output == "found"
+        } catch {
+            return false
+        }
     }
 
     private func loadAppConfig() -> AppConfig? {
