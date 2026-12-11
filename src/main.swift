@@ -166,17 +166,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return nil
         }
 
-        // Fill the side with more horizontal room, clamped to at least 1/3 of the screen width
-        // so thirds (1/3 + 2/3), halves (1/2 + 1/2), and custom splits all tile cleanly.
-        let minWidth = screenRect.width / 3.0
-        let maxWidth = screenRect.width * 0.75
+        // Snap the new Chrome window to either 2/3 (when the reference window leaves >= ~58% room,
+        // e.g. a 1/3 sidebar) or 1/2 (never narrower than 1/2).
+        let available = maxSpace
+        let width: CGFloat = available >= screenRect.width * (7.0 / 12.0)
+            ? screenRect.width * (2.0 / 3.0)
+            : screenRect.width / 2.0
 
         if rightSpace >= leftSpace {
-            let width = min(max(rightSpace, minWidth), maxWidth)
             let left = screenRect.maxX - width
             return CGRect(x: left, y: screenRect.minY, width: width, height: screenRect.height)
         } else {
-            let width = min(max(leftSpace, minWidth), maxWidth)
             return CGRect(x: screenRect.minX, y: screenRect.minY, width: width, height: screenRect.height)
         }
     }
