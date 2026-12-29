@@ -14,6 +14,7 @@ struct AppConfig: Codable {
     let defaultProfileName: String?
     let slackDeepLinks: Bool?
     let slackWorkspaces: [String: String]?
+    let t3CodeDeepLinks: Bool?
     let autoTile: Bool?
     let focusExistingTab: Bool?
 }
@@ -51,19 +52,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         handledAnyURL = true
 
         let appConfig = loadAppConfig()
-        var slackURLs: [URL] = []
+        var deepLinkURLs: [URL] = []
         var browserURLs: [URL] = []
 
         let slackEnabled = (appConfig?.slackDeepLinks ?? true) && isSlackAvailable()
+        let t3CodeEnabled = (appConfig?.t3CodeDeepLinks ?? true) && isT3CodeAvailable()
         for url in urls {
             if slackEnabled, let deepLink = rewriteSlackURL(url, config: appConfig) {
-                slackURLs.append(deepLink)
+                deepLinkURLs.append(deepLink)
+            } else if t3CodeEnabled, let deepLink = rewriteT3CodeURL(url) {
+                deepLinkURLs.append(deepLink)
             } else {
                 browserURLs.append(url)
             }
         }
 
-        for deepLink in slackURLs {
+        for deepLink in deepLinkURLs {
             NSWorkspace.shared.open(deepLink)
         }
 
@@ -400,6 +404,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func isSlackAvailable() -> Bool {
         guard let probe = URL(string: "slack://open") else { return false }
         return NSWorkspace.shared.urlForApplication(toOpen: probe) != nil
+    }
+
+    private func isT3CodeAvailable() -> Bool {
+        guard let probe = URL(string: "t3code://new") else { return false }
+        return NSWorkspace.shared.urlForApplication(toOpen: probe) != nil
+    }
+
+    private func rewriteT3CodeURL(_ url: URL) -> URL? {
+        guard let scheme = url.scheme?.lowercased(),
+              scheme == "https" || scheme == "http",
+              let host = url.host?.lowercased(),
+              host == "app.t3.codes" || host == "latest.app.t3.codes" || host == "nightly.app.t3.codes",
+              url.port == nil,
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+
+        let rawPath = components.percentEncodedPath
+        let querySuffix = components.percentEncodedQuery.flatMap { $0.isEmpty ? nil : "?\($0)" } ?? ""
+
+        // Case 1: https://app.t3.codes/new[/][?prompt=...&repo=...&provider=...&model=...&pr=...]
+        if rawPath == "/new" || rawPath == "/new/" {
+            return URL(string: "t3code://new\(querySuffix)")
+        }
+
+        // Case 2: https://app.t3.codes/threads/<envId>/<threadId>[/][?prompt=...]
+        if rawPath.hasPrefix("/threads/") {
+            let suffix = String(rawPath.dropFirst("/threads".count))
+            guard let (envID, threadID) = parseTwoPathSegments(suffix) else {
+                return nil
+            }
+            return URL(string: "t3code://threads/\(envID)/\(threadID)\(querySuffix)")
+        }
+
+        // Case 3: https://app.t3.codes/<envId>/<threadId>[/]?prompt=...
+        let hasPromptParam = (components.queryItems ?? []).contains { $0.name == "prompt" }
+        if hasPromptParam, let (envID, threadID) = parseTwoPathSegments(rawPath) {
+            return URL(string: "t3code://threads/\(envID)/\(threadID)\(querySuffix)")
+        }
+
+        return nil
+    }
+
+    private func parseTwoPathSegments(_ rawPath: String) -> (String, String)? {
+        guard rawPath.hasPrefix("/") else { return nil }
+        var trimmed = rawPath.dropFirst()
+        if trimmed.hasSuffix("/") {
+            trimmed = trimmed.dropLast()
+        }
+        let segments = trimmed.split(separator: "/", omittingEmptySubsequences: false)
+        guard segments.count == 2, !segments[0].isEmpty, !segments[1].isEmpty else {
+            return nil
+        }
+        return (String(segments[0]), String(segments[1]))
     }
 
     private func rewriteSlackURL(_ url: URL, config: AppConfig?) -> URL? {

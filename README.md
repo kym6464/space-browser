@@ -8,6 +8,7 @@ A tiny, zero-dependency macOS default browser shim that routes `http`/`https` li
 - **Chrome window exists on current Space:** if the URL is already open in a tab on the current Space, focuses that window and selects that tab instead of opening a duplicate (disable via `"focusExistingTab": false` in `~/.config/space-browser/config.json`); otherwise opens the link as a new tab in your default profile.
 - **Temporary profile override:** switch to another profile (e.g. a personal or service account) for one link (`--once`) or a short window (`--for 10m`)—opening a new window in that profile on the current Space, then automatically reverting to your default.
 - **Direct Slack deep links:** intercepts `*.slack.com/archives/...` and `app.slack.com/client/...` links and opens them straight in Slack.app via `slack://` (no throwaway Chrome redirect tab). Auto-discovers signed-in workspaces from Slack’s local state; pairs nicely with setting Slack’s Dock option to **Assign To → All Desktops**.
+- **Direct T3 Code deep links:** intercepts `app.t3.codes/threads/...`, `app.t3.codes/new...`, and thread prompt links and opens them straight in T3 Code via `t3code://` (no throwaway Chrome redirect tab; disable via `"t3CodeDeepLinks": false` in `~/.config/space-browser/config.json`).
 
 ## Install
 

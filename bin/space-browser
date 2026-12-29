@@ -152,6 +152,8 @@ def cmd_status():
         print(f"Slack:    enabled{detail}")
     else:
         print("Slack:    disabled")
+    t3_enabled = cfg.get("t3CodeDeepLinks", True)
+    print(f"T3 Code:  {'enabled' if t3_enabled else 'disabled'}")
     if not OVERRIDE_FILE.exists():
         print("Override: none")
         return
