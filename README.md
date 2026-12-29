@@ -9,6 +9,7 @@ A tiny, zero-dependency macOS default browser shim that routes `http`/`https` li
 - **Temporary profile override:** switch to another profile (e.g. a personal or service account) for one link (`--once`) or a short window (`--for 10m`)—opening a new window in that profile on the current Space, then automatically reverting to your default.
 - **Direct Slack deep links:** intercepts `*.slack.com/archives/...` and `app.slack.com/client/...` links and opens them straight in Slack.app via `slack://` (no throwaway Chrome redirect tab). Auto-discovers signed-in workspaces from Slack’s local state; pairs nicely with setting Slack’s Dock option to **Assign To → All Desktops**.
 - **Direct T3 Code deep links:** intercepts `app.t3.codes/threads/...`, `app.t3.codes/new...`, and thread prompt links and opens them straight in T3 Code via `t3code://` (no throwaway Chrome redirect tab; disable via `"t3CodeDeepLinks": false` in `~/.config/space-browser/config.json`).
+- **Routing logs:** writes routing decisions, deep-link rewrites, and errors to `~/Library/Logs/SpaceBrowser.log` with automatic 1 MB rotation (`space-browser logs`; disable via `"logging": false` in `~/.config/space-browser/config.json`).
 
 ## Install
 
@@ -51,6 +52,7 @@ space-browser status                     # show default profile and active overr
 space-browser use personal --once        # open next link in Personal, then auto-reset
 space-browser use personal --for 10m     # route links to Personal for 10 minutes (default TTL)
 space-browser reset                      # immediately revert to default profile
+space-browser logs [-n 50] [-f]          # view or follow routing logs
 ```
 
 ## Related

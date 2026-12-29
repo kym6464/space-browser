@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 
 CHROME_LOCAL_STATE = Path.home() / "Library/Application Support/Google/Chrome/Local State"
+LOG_FILE = Path.home() / "Library/Logs/SpaceBrowser.log"
 XDG_CONFIG_HOME = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
 CONFIG_DIR = XDG_CONFIG_HOME / "space-browser"
 CONFIG_FILE = CONFIG_DIR / "config.json"
@@ -154,6 +155,11 @@ def cmd_status():
         print("Slack:    disabled")
     t3_enabled = cfg.get("t3CodeDeepLinks", True)
     print(f"T3 Code:  {'enabled' if t3_enabled else 'disabled'}")
+    logging_enabled = cfg.get("logging", True)
+    if logging_enabled:
+        print(f"Logging:  enabled ({LOG_FILE})")
+    else:
+        print("Logging:  disabled")
     if not OVERRIDE_FILE.exists():
         print("Override: none")
         return
@@ -250,6 +256,40 @@ def cmd_default(args):
     print(f"Default profile set to {label} [{profile['directory']}].")
 
 
+def cmd_logs(args):
+    follow = False
+    lines = 50
+    i = 0
+    while i < len(args):
+        flag = args[i]
+        if flag in ("-f", "--follow"):
+            follow = True
+            i += 1
+        elif flag in ("-n", "--lines"):
+            if i + 1 >= len(args):
+                sys.exit(f"{flag} requires a number of lines")
+            try:
+                lines = int(args[i + 1])
+            except ValueError:
+                sys.exit(f"Invalid line count: {args[i + 1]!r}")
+            i += 2
+        else:
+            sys.exit(f"Unknown option: {flag}\nUsage: space-browser logs [-n 50] [-f]")
+
+    if not LOG_FILE.exists():
+        print(f"No log file yet at {LOG_FILE}.")
+        if not follow:
+            return
+        LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        LOG_FILE.touch(mode=0o600)
+
+    cmd = ["tail", "-n", str(lines)]
+    if follow:
+        cmd.append("-f")
+    cmd.append(str(LOG_FILE))
+    os.execvp("tail", cmd)
+
+
 def usage():
     print(
         """Usage: space-browser <command>
@@ -259,7 +299,8 @@ Commands:
   profiles                            List Chrome profiles
   use <name|email> [--once|--for 10m] Temporarily route links to another profile (default: 10m)
   reset                               Clear temporary override back to default
-  default <name|email>                Change the default profile"""
+  default <name|email>                Change the default profile
+  logs [-n 50] [-f]                   Show or follow ~/Library/Logs/SpaceBrowser.log"""
     )
 
 
@@ -279,6 +320,8 @@ def main():
         cmd_reset()
     elif cmd == "default":
         cmd_default(rest)
+    elif cmd == "logs":
+        cmd_logs(rest)
     else:
         sys.exit(f"Unknown command: {cmd}\nRun `space-browser --help` for usage.")
 

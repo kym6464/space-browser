@@ -17,12 +17,97 @@ struct AppConfig: Codable {
     let t3CodeDeepLinks: Bool?
     let autoTile: Bool?
     let focusExistingTab: Bool?
+    let logging: Bool?
 }
 
 struct WindowSnapshot {
     let windowNumber: Int
     let owner: String
     let bounds: CGRect
+}
+
+enum SlackRewriteResult {
+    case notSlack
+    case deepLink(URL)
+    case skipped(String)
+}
+
+final class FileLogger {
+    private let logURL: URL
+    private let maxBytes: UInt64 = 1_048_576
+    private let queue = DispatchQueue(label: "com.local.SpaceBrowser.logger")
+    private let pid = ProcessInfo.processInfo.processIdentifier
+    private var enabled = true
+
+    private lazy var formatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        f.timeZone = .current
+        return f
+    }()
+
+    init() {
+        logURL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Logs/SpaceBrowser.log")
+    }
+
+    func setEnabled(_ enabled: Bool) {
+        queue.sync {
+            self.enabled = enabled
+        }
+    }
+
+    func info(_ message: String) {
+        write(level: "INFO", message: message)
+    }
+
+    func warn(_ message: String) {
+        write(level: "WARN", message: message)
+    }
+
+    func error(_ message: String) {
+        write(level: "ERROR", message: message)
+    }
+
+    func flush() {
+        queue.sync {}
+    }
+
+    private func write(level: String, message: String) {
+        let sanitized = message
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+        queue.async { [weak self] in
+            guard let self, self.enabled else { return }
+            let timestamp = self.formatter.string(from: Date())
+            let line = "\(timestamp) [pid=\(self.pid)] [\(level)] \(sanitized)\n"
+            guard let data = line.data(using: .utf8) else { return }
+            self.appendLine(data)
+        }
+    }
+
+    private func appendLine(_ data: Data) {
+        let fm = FileManager.default
+        let dir = logURL.deletingLastPathComponent()
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        if let attrs = try? fm.attributesOfItem(atPath: logURL.path),
+           let size = attrs[.size] as? UInt64,
+           size >= maxBytes {
+            let backupURL = logURL.appendingPathExtension("1")
+            try? fm.removeItem(at: backupURL)
+            try? fm.moveItem(at: logURL, to: backupURL)
+        }
+
+        if !fm.fileExists(atPath: logURL.path) {
+            fm.createFile(atPath: logURL.path, contents: nil, attributes: [.posixPermissions: 0o600])
+        }
+
+        guard let handle = try? FileHandle(forWritingTo: logURL) else { return }
+        defer { try? handle.close() }
+        _ = try? handle.seekToEnd()
+        try? handle.write(contentsOf: data)
+    }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -35,16 +120,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .appendingPathComponent(".config/space-browser", isDirectory: true)
     }()
 
+    private let logger = FileLogger()
     private var handledAnyURL = false
+    private var pendingOperations = 0
     private var exitTimer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // Exit shortly after launch if no URL event arrives (e.g., opened directly).
-        scheduleExit(delay: handledAnyURL ? 0.5 : 1.0)
+        // Exit shortly after launch only if no URL event arrived (e.g., opened directly).
+        if !handledAnyURL && pendingOperations == 0 {
+            scheduleExit(delay: 1.0)
+        }
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
         handleURLs(urls)
+    }
+
+    private func beginOperation() {
+        pendingOperations += 1
+        exitTimer?.invalidate()
+        exitTimer = nil
+    }
+
+    private func endOperation(idleDelay: TimeInterval = 2.0) {
+        pendingOperations = max(0, pendingOperations - 1)
+        if pendingOperations == 0 {
+            scheduleExit(delay: idleDelay)
+        }
     }
 
     private func handleURLs(_ urls: [URL]) {
@@ -52,29 +154,69 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         handledAnyURL = true
 
         let appConfig = loadAppConfig()
-        var deepLinkURLs: [URL] = []
+        logger.setEnabled(appConfig?.logging ?? true)
+        logger.info("received count=\(urls.count)")
+
+        var deepLinks: [(original: URL, deepLink: URL, target: String)] = []
         var browserURLs: [URL] = []
 
         let slackEnabled = (appConfig?.slackDeepLinks ?? true) && isSlackAvailable()
         let t3CodeEnabled = (appConfig?.t3CodeDeepLinks ?? true) && isT3CodeAvailable()
         for url in urls {
-            if slackEnabled, let deepLink = rewriteSlackURL(url, config: appConfig) {
-                deepLinkURLs.append(deepLink)
-            } else if t3CodeEnabled, let deepLink = rewriteT3CodeURL(url) {
-                deepLinkURLs.append(deepLink)
-            } else {
-                browserURLs.append(url)
+            if slackEnabled {
+                switch rewriteSlackURL(url, config: appConfig) {
+                case .deepLink(let deepLink):
+                    logger.info("route=slack url=\(url.absoluteString) -> \(deepLink.absoluteString)")
+                    deepLinks.append((original: url, deepLink: deepLink, target: "slack"))
+                    continue
+                case .skipped(let reason):
+                    logger.info("route=chrome reason=\(reason) url=\(url.absoluteString)")
+                    browserURLs.append(url)
+                    continue
+                case .notSlack:
+                    break
+                }
             }
+
+            if t3CodeEnabled, let deepLink = rewriteT3CodeURL(url) {
+                logger.info("route=t3code url=\(url.absoluteString) -> \(deepLink.absoluteString)")
+                deepLinks.append((original: url, deepLink: deepLink, target: "t3code"))
+                continue
+            }
+
+            logger.info("route=chrome url=\(url.absoluteString)")
+            browserURLs.append(url)
         }
 
-        for deepLink in deepLinkURLs {
-            NSWorkspace.shared.open(deepLink)
+        for entry in deepLinks {
+            openDeepLink(entry.deepLink, originalURL: entry.original, target: entry.target, config: appConfig)
         }
 
         if !browserURLs.isEmpty {
             openInChrome(browserURLs, config: appConfig)
-        } else {
-            scheduleExit(delay: 0.4)
+        } else if pendingOperations == 0 {
+            scheduleExit(delay: 2.0)
+        }
+    }
+
+    private func openDeepLink(_ deepLink: URL, originalURL: URL, target: String, config: AppConfig?) {
+        beginOperation()
+        let openConfig = NSWorkspace.OpenConfiguration()
+        NSWorkspace.shared.open(deepLink, configuration: openConfig) { [weak self] app, error in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if let error {
+                    let nsErr = error as NSError
+                    self.logger.error(
+                        "deep-link failed target=\(target) url=\(deepLink.absoluteString) domain=\(nsErr.domain) code=\(nsErr.code) error=\(nsErr.localizedDescription) -> falling back to Chrome"
+                    )
+                    self.openInChrome([originalURL], config: config)
+                } else {
+                    let appName = app?.localizedName ?? "unknown"
+                    self.logger.info("deep-link opened target=\(target) app=\(appName) url=\(deepLink.absoluteString)")
+                }
+                self.endOperation()
+            }
         }
     }
 
@@ -92,13 +234,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let spaceBounds = chromeWindowsOnSpace.map { $0.bounds }
             var unmatched: [URL] = []
             for url in urls {
-                if !focusExistingChromeTab(for: url, chromeBoundsOnSpace: spaceBounds) {
+                if focusExistingChromeTab(for: url, chromeBoundsOnSpace: spaceBounds) {
+                    logger.info("chrome focused-existing-tab url=\(url.absoluteString)")
+                } else {
                     unmatched.append(url)
                 }
             }
             remainingURLs = unmatched
             if remainingURLs.isEmpty {
-                scheduleExit(delay: 0.2)
+                if pendingOperations == 0 {
+                    scheduleExit(delay: 2.0)
+                }
                 return
             }
         }
@@ -114,6 +260,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         args.append(contentsOf: remainingURLs.map { $0.absoluteString })
 
+        logger.info("chrome launch profile=\(profileDir) newWindow=\(openNewWindow) autoTile=\(targetBounds != nil) count=\(remainingURLs.count)")
+
         let process = Process()
         process.executableURL = URL(fileURLWithPath: chromeBinary)
         process.arguments = args
@@ -123,29 +271,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         do {
             try process.run()
         } catch {
+            logger.warn("chrome direct launch failed error=\(error.localizedDescription) -> falling back to NSWorkspace")
             // Fallback to NSWorkspace if direct binary invocation fails.
             let openConfig = NSWorkspace.OpenConfiguration()
+            beginOperation()
             NSWorkspace.shared.open(
                 remainingURLs,
                 withApplicationAt: URL(fileURLWithPath: "/Applications/Google Chrome.app"),
                 configuration: openConfig
-            )
+            ) { [weak self] _, openError in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    if let openError {
+                        self.logger.error("chrome NSWorkspace fallback failed error=\(openError.localizedDescription)")
+                    }
+                    self.endOperation()
+                }
+            }
         }
 
         if let bounds = targetBounds {
-            // Keep app alive briefly while waiting for the new Chrome window to appear, then tile it.
-            scheduleExit(delay: 3.5)
+            beginOperation()
             DispatchQueue.global(qos: .userInteractive).async { [weak self] in
                 self?.waitAndPositionNewChromeWindow(
                     existingChromeIDs: existingChromeIDs,
                     targetBounds: bounds
                 )
                 DispatchQueue.main.async {
-                    self?.scheduleExit(delay: 0.2)
+                    self?.endOperation()
                 }
             }
-        } else {
-            scheduleExit(delay: 0.4)
+        } else if pendingOperations == 0 {
+            scheduleExit(delay: 2.0)
         }
     }
 
@@ -253,13 +410,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         end tell
         """
 
+        let errPipe = Pipe()
         let osa = Process()
         osa.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
         osa.arguments = ["-e", script]
         osa.standardOutput = FileHandle.nullDevice
-        osa.standardError = FileHandle.nullDevice
-        try? osa.run()
-        osa.waitUntilExit()
+        osa.standardError = errPipe
+        do {
+            try osa.run()
+            osa.waitUntilExit()
+            if osa.terminationStatus != 0 {
+                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                let errMsg = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                logger.warn("auto-tile osascript exit=\(osa.terminationStatus) stderr=\(errMsg)")
+            }
+        } catch {
+            logger.warn("auto-tile osascript launch failed error=\(error.localizedDescription)")
+        }
     }
 
     private func appleScriptString(_ value: String) -> String {
@@ -353,19 +520,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         """
 
         let pipe = Pipe()
+        let errPipe = Pipe()
         let osa = Process()
         osa.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
         osa.arguments = ["-e", script]
         osa.standardOutput = pipe
-        osa.standardError = FileHandle.nullDevice
+        osa.standardError = errPipe
 
         do {
             try osa.run()
             osa.waitUntilExit()
+            if osa.terminationStatus != 0 {
+                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                let errMsg = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                logger.warn("focus-tab osascript exit=\(osa.terminationStatus) stderr=\(errMsg)")
+            }
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
             let output = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
             return output == "found"
         } catch {
+            logger.warn("focus-tab osascript launch failed error=\(error.localizedDescription)")
             return false
         }
     }
@@ -460,12 +634,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return (String(segments[0]), String(segments[1]))
     }
 
-    private func rewriteSlackURL(_ url: URL, config: AppConfig?) -> URL? {
+    private func isSlackID(_ value: String, prefixes: [Character]) -> Bool {
+        guard value.count >= 8, let first = value.first, prefixes.contains(first) else {
+            return false
+        }
+        return value.unicodeScalars.allSatisfy { scalar in
+            (scalar >= "A" && scalar <= "Z") || (scalar >= "0" && scalar <= "9")
+        }
+    }
+
+    private func isSlackTeamID(_ value: String) -> Bool {
+        isSlackID(value, prefixes: ["T", "E"])
+    }
+
+    private func isSlackChannelID(_ value: String) -> Bool {
+        isSlackID(value, prefixes: ["C", "D", "G"])
+    }
+
+    private func isSlackTimestamp(_ value: String) -> Bool {
+        let parts = value.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty else {
+            return false
+        }
+        return parts[0].unicodeScalars.allSatisfy { $0 >= "0" && $0 <= "9" }
+            && parts[1].unicodeScalars.allSatisfy { $0 >= "0" && $0 <= "9" }
+    }
+
+    private func rewriteSlackURL(_ url: URL, config: AppConfig?) -> SlackRewriteResult {
         guard let scheme = url.scheme?.lowercased(),
               scheme == "https" || scheme == "http",
               let host = url.host?.lowercased(),
               host.hasSuffix(".slack.com") else {
-            return nil
+            return .notSlack
         }
 
         let parts = url.pathComponents.filter { $0 != "/" }
@@ -476,31 +676,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if host == "app.slack.com", parts.count >= 3, parts[0] == "client" {
             let teamID = parts[1]
             let channelID = parts[2]
-            var threadTS: String? = nil
-            if parts.count >= 5, parts[3] == "thread", let dash = parts[4].firstIndex(of: "-") {
-                let candidate = String(parts[4][parts[4].index(after: dash)...])
-                if !candidate.isEmpty {
-                    threadTS = candidate
-                }
+            guard isSlackTeamID(teamID) else {
+                return .skipped("slack-invalid-team-id")
             }
-            return buildSlackDeepLink(teamID: teamID, channelID: channelID, messageTS: nil, threadTS: threadTS)
+            guard isSlackChannelID(channelID) else {
+                return .skipped("slack-non-channel-client-route")
+            }
+            if parts.count == 3 {
+                guard let deepLink = buildSlackDeepLink(teamID: teamID, channelID: channelID, messageTS: nil, threadTS: nil) else {
+                    return .skipped("slack-build-failed")
+                }
+                return .deepLink(deepLink)
+            }
+            if parts.count == 5, parts[3] == "thread", let dash = parts[4].firstIndex(of: "-") {
+                let candidate = String(parts[4][parts[4].index(after: dash)...])
+                guard isSlackTimestamp(candidate) else {
+                    return .skipped("slack-invalid-thread-ts")
+                }
+                guard let deepLink = buildSlackDeepLink(teamID: teamID, channelID: channelID, messageTS: nil, threadTS: candidate) else {
+                    return .skipped("slack-build-failed")
+                }
+                return .deepLink(deepLink)
+            }
+            return .skipped("slack-unsupported-client-subroute")
         }
 
         // Case 2: https://<workspace>.slack.com/archives/<CHANNEL_ID>[/p<TIMESTAMP>][?thread_ts=...]
         if parts.count >= 2, parts[0] == "archives" {
             let channelID = parts[1]
+            guard isSlackChannelID(channelID) else {
+                return .skipped("slack-invalid-channel-id")
+            }
+            guard parts.count <= 3 else {
+                return .skipped("slack-unsupported-archive-subroute")
+            }
             guard let teamID = resolveSlackTeamID(forHost: host, config: config) else {
-                return nil
+                return .skipped("slack-unknown-workspace:\(host)")
             }
             var messageTS: String? = nil
-            if parts.count >= 3 {
-                messageTS = parseSlackPathTimestamp(parts[2])
+            if parts.count == 3 {
+                guard let parsedTS = parseSlackPathTimestamp(parts[2]) else {
+                    return .skipped("slack-invalid-message-ts")
+                }
+                messageTS = parsedTS
             }
             let threadTS = queryMap["thread_ts"]
-            return buildSlackDeepLink(teamID: teamID, channelID: channelID, messageTS: messageTS, threadTS: threadTS)
+            guard let deepLink = buildSlackDeepLink(teamID: teamID, channelID: channelID, messageTS: messageTS, threadTS: threadTS) else {
+                return .skipped("slack-build-failed")
+            }
+            return .deepLink(deepLink)
         }
 
-        return nil
+        return .skipped("slack-unmatched-path")
     }
 
     private func parseSlackPathTimestamp(_ segment: String) -> String? {
@@ -615,7 +842,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func scheduleExit(delay: TimeInterval) {
         exitTimer?.invalidate()
-        exitTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { _ in
+        exitTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+            guard let self, self.pendingOperations == 0 else { return }
+            self.logger.flush()
             NSApp.terminate(nil)
         }
     }
