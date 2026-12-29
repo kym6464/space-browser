@@ -32,6 +32,12 @@ enum SlackRewriteResult {
     case skipped(String)
 }
 
+enum TabFocusResult {
+    case notFound
+    case focused
+    case focusedAndUpdatedFragment
+}
+
 final class FileLogger {
     private let logURL: URL
     private let maxBytes: UInt64 = 1_048_576
@@ -234,9 +240,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let spaceBounds = chromeWindowsOnSpace.map { $0.bounds }
             var unmatched: [URL] = []
             for url in urls {
-                if focusExistingChromeTab(for: url, chromeBoundsOnSpace: spaceBounds) {
+                switch focusExistingChromeTab(for: url, chromeBoundsOnSpace: spaceBounds) {
+                case .focused:
                     logger.info("chrome focused-existing-tab url=\(url.absoluteString)")
-                } else {
+                case .focusedAndUpdatedFragment:
+                    logger.info("chrome focused-existing-tab action=update-fragment url=\(url.absoluteString)")
+                case .notFound:
                     unmatched.append(url)
                 }
             }
@@ -447,10 +456,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return str
     }
 
-    private func focusExistingChromeTab(for url: URL, chromeBoundsOnSpace: [CGRect]) -> Bool {
-        guard !chromeBoundsOnSpace.isEmpty else { return false }
+    private func extractFragment(from url: URL) -> String {
+        let str = url.absoluteString
+        guard let hashIdx = str.firstIndex(of: "#") else {
+            return ""
+        }
+        return String(str[str.index(after: hashIdx)...])
+    }
+
+    private func focusExistingChromeTab(for url: URL, chromeBoundsOnSpace: [CGRect]) -> TabFocusResult {
+        guard !chromeBoundsOnSpace.isEmpty else { return .notFound }
 
         let targetLiteral = appleScriptString(normalizeURLForComparison(url))
+        let targetFragmentLiteral = appleScriptString(extractFragment(from: url))
         let boundsEntries = chromeBoundsOnSpace.map { rect -> String in
             let l = Int(rect.minX.rounded())
             let t = Int(rect.minY.rounded())
@@ -473,20 +491,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                    (my absVal((item 4 of b1) - (item 4 of b2)) <= tol)
         end boundsMatch
 
-        on normalizeURL(u)
+        on splitURLFragment(u)
             set s to u as text
-            set AppleScript's text item delimiters to "#"
-            if (count of text items of s) > 1 then
-                set s to text item 1 of s
+            set hashPos to offset of "#" in s
+            if hashPos is 0 then
+                return {s, ""}
             end if
-            set AppleScript's text item delimiters to ""
+            if hashPos is 1 then
+                set basePart to ""
+            else
+                set basePart to text 1 thru (hashPos - 1) of s
+            end if
+            if hashPos is (length of s) then
+                set fragPart to ""
+            else
+                set fragPart to text (hashPos + 1) thru -1 of s
+            end if
+            return {basePart, fragPart}
+        end splitURLFragment
+
+        on stripTrailingSlashes(s)
             repeat while (length of s) > 1 and (character -1 of s) is "/"
                 set s to text 1 thru -2 of s
             end repeat
             return s
-        end normalizeURL
+        end stripTrailingSlashes
 
         set targetURL to \(targetLiteral)
+        set targetFragment to \(targetFragmentLiteral)
         set spaceBounds to {\(boundsEntries)}
 
         if not (application "Google Chrome" is running) then
@@ -506,10 +538,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if onSpace then
                     set tabCount to count of tabs of w
                     repeat with i from 1 to tabCount
-                        if my normalizeURL(URL of tab i of w) is targetURL then
+                        set parts to my splitURLFragment(URL of tab i of w)
+                        set tabBase to item 1 of parts
+                        set tabFragment to item 2 of parts
+                        if my stripTrailingSlashes(tabBase) is targetURL then
                             set active tab index of w to i
                             set index of w to 1
                             activate
+                            if targetFragment is not "" then
+                                considering case
+                                    set fragmentDiffers to (tabFragment is not targetFragment)
+                                end considering
+                                if fragmentDiffers then
+                                    set URL of tab i of w to (tabBase & "#" & targetFragment)
+                                    return "found_fragment"
+                                end if
+                            end if
                             return "found"
                         end if
                     end repeat
@@ -537,10 +581,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
             let output = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            return output == "found"
+            switch output {
+            case "found_fragment":
+                return .focusedAndUpdatedFragment
+            case "found":
+                return .focused
+            default:
+                return .notFound
+            }
         } catch {
             logger.warn("focus-tab osascript launch failed error=\(error.localizedDescription)")
-            return false
+            return .notFound
         }
     }
 
